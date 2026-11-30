@@ -50,6 +50,9 @@ class PPO:
         value_loss_coef: float = 1.0,
         entropy_coef: float = 0.01,
         learning_rate: float = 0.001,
+        critic_learning_rate: float | None = None,
+        learning_rate_min: float = 1e-5,
+        learning_rate_max: float = 1e-2,
         max_grad_norm: float = 1.0,
         optimizer: str = "adam",
         use_clipped_value_loss: bool = True,
@@ -66,7 +69,13 @@ class PPO:
         multi_gpu_cfg: dict | None = None,
         grad_reduce_bucket_mb: float = 25,
     ) -> None:
-        """Initialize the algorithm with models, storage, and optimization settings."""
+        """Initialize the algorithm with models, storage, and optimization settings.
+
+        ``learning_rate`` is the actor's, and the critic's too unless ``critic_learning_rate`` is set; with it set,
+        the optimizer holds the actor and the critic as two parameter groups, and the adaptive schedule moves only
+        the actor's. The adaptive schedule keeps the learning rate within ``[learning_rate_min, learning_rate_max]``.
+        Parameters that do not require gradients are not updated.
+        """
         # Device-related parameters
         self.device = device
         self.is_multi_gpu = multi_gpu_cfg is not None
@@ -97,9 +106,18 @@ class PPO:
         self._raw_critic = self.critic
 
         # Create the optimizer
-        self.optimizer = resolve_optimizer(optimizer)(
-            chain(self.actor.parameters(), self.critic.parameters()), lr=learning_rate
-        )  # type: ignore
+        if critic_learning_rate is None:
+            self.optimizer = resolve_optimizer(optimizer)(
+                chain(self.actor.parameters(), self.critic.parameters()), lr=learning_rate
+            )  # type: ignore
+        else:
+            self.optimizer = resolve_optimizer(optimizer)(
+                [
+                    {"params": list(self.actor.parameters()), "lr": learning_rate},
+                    {"params": list(self.critic.parameters()), "lr": critic_learning_rate},
+                ],
+                lr=learning_rate,
+            )  # type: ignore
 
         # Add storage
         self.storage = storage
@@ -118,6 +136,9 @@ class PPO:
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.learning_rate = learning_rate
+        self.critic_learning_rate = critic_learning_rate
+        self.learning_rate_min = learning_rate_min
+        self.learning_rate_max = learning_rate_max
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
         self.use_mixed_precision = use_mixed_precision
 
@@ -251,9 +272,9 @@ class PPO:
                         # Update the learning rate only on the main process
                         if self.gpu_global_rank == 0:
                             if kl_mean > self.desired_kl * 2.0:
-                                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+                                self.learning_rate = max(self.learning_rate_min, self.learning_rate / 1.5)
                             elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+                                self.learning_rate = min(self.learning_rate_max, self.learning_rate * 1.5)
 
                         # Update the learning rate for all GPUs
                         if self.is_multi_gpu:
@@ -261,8 +282,11 @@ class PPO:
                             torch.distributed.broadcast(lr_tensor, src=0)
                             self.learning_rate = lr_tensor.item()
 
-                        # Update the learning rate for all parameter groups
-                        for param_group in self.optimizer.param_groups:
+                        # Update the learning rate of the actor's parameter group, or of all with one group
+                        param_groups = self.optimizer.param_groups
+                        if self.critic_learning_rate is not None:
+                            param_groups = param_groups[:1]
+                        for param_group in param_groups:
                             param_group["lr"] = self.learning_rate
 
                 # Surrogate loss

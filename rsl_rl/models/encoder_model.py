@@ -35,6 +35,7 @@ class EncoderDecoderModel(nn.Module):
         activation: str = "relu",
         obs_normalization: bool = False,
         distribution_cfg: dict | None = None,
+        freeze_encoder: bool = False,
     ) -> None:
         """Initialize the encoder-decoder model.
 
@@ -53,6 +54,8 @@ class EncoderDecoderModel(nn.Module):
             obs_normalization: Whether to normalize the encoder and decoder observations.
             distribution_cfg: Configuration dictionary for the output distribution. If provided, the model outputs
                 stochastic values sampled from the distribution.
+            freeze_encoder: Whether the encoder is excluded from training: its parameters do not take gradients
+                and its observation normalization keeps its statistics. The decoder and the distribution train.
         """
         super().__init__()
 
@@ -88,6 +91,11 @@ class EncoderDecoderModel(nn.Module):
         # initialize distribution parameters
         if self.distribution is not None:
             self.distribution.init_mlp_weights(self.decoder)
+
+        # freeze the encoder
+        self.freeze_encoder = freeze_encoder
+        if freeze_encoder:
+            self.encoder.requires_grad_(False)
 
     def forward(
         self,
@@ -178,8 +186,9 @@ class EncoderDecoderModel(nn.Module):
         """Update observation-normalization statistics from a batch of observations."""
         if self.obs_normalization:
             # update encoder normalization
-            encoder_obs = torch.cat([obs[obs_group] for obs_group in self.encoder_obs_groups], dim=-1)
-            self.encoder_obs_normalization.update(encoder_obs)
+            if not self.freeze_encoder:
+                encoder_obs = torch.cat([obs[obs_group] for obs_group in self.encoder_obs_groups], dim=-1)
+                self.encoder_obs_normalization.update(encoder_obs)
             # update decoder normalization
             decoder_obs = torch.cat([obs[obs_group] for obs_group in self.decoder_obs_groups], dim=-1)
             self.decoder_obs_normalization.update(decoder_obs)
